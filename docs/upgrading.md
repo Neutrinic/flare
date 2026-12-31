@@ -1,5 +1,12 @@
 # Upgrading
 
+## 1.4 to 1.5
+
+### Use OpenTelemetry agent 2.34.0
+
+Flare 1.5 is built and tested against agent 2.34.0. Replace the agent JAR when you replace Flare's
+([#248](https://github.com/Neutrinic/flare/issues/248)).
+
 ## 1.3 to 1.4
 
 ### Spark 3.3 is deprecated
