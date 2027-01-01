@@ -31,3 +31,7 @@ site/
 
 # Python bytecode (benchmarks/)
 __pycache__/
+
+# Cluster tests: local settings and output
+cluster-tests/cluster.env
+cluster-tests/out/

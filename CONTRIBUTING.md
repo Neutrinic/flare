@@ -29,6 +29,9 @@ sbt assembly
 sbt ++2.12.18 compile
 ```
 
+End-to-end checks on a real cluster, including killed executors and a stopped driver, are in
+[`cluster-tests/`](cluster-tests/README.md). Maintainers run them before a release.
+
 ### Building against a specific Spark version
 
 The default build targets Spark 3.5.1. Override with:
