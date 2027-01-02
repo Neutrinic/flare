@@ -1,7 +1,7 @@
-"""tpcds.py DATA QUERIES PASSES RESULT: every query in QUERIES, PASSES times in one application.
+"""tpcds.py DATA QUERIES PASSES RESULT [KNOWN_FAILURES...]: every query in QUERIES, PASSES times in one application.
 
 DATA holds one <table>.parquet per table, from tpcds_generate.py. A query that fails is recorded in
-RESULT and the run goes on.
+RESULT and the run goes on, but the exit status is 1 unless the query is one of KNOWN_FAILURES.
 """
 import glob
 import json
@@ -13,6 +13,7 @@ import time
 from pyspark.sql import SparkSession
 
 data, queries, passes, result = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+known_failures = set(sys.argv[5:])
 
 
 def number(path):
@@ -23,10 +24,13 @@ def number(path):
 spark = SparkSession.builder.getOrCreate()
 for path in glob.glob(f"{data}/*.parquet"):
     spark.read.parquet(path).createOrReplaceTempView(os.path.basename(path)[:-len(".parquet")])
+paths = sorted(glob.glob(f"{queries}/q*.sql"), key=number)
+if not paths:
+    sys.exit(f"no queries in {queries}")
 runs = []
 for n in range(1, passes + 1):
     started, errors = time.time(), 0
-    for path in sorted(glob.glob(f"{queries}/q*.sql"), key=number):
+    for path in paths:
         query = os.path.basename(path)[:-len(".sql")]
         spark.sparkContext.setJobDescription(f"tpcds {query}")
         t, rows, error = time.time(), None, None
@@ -41,3 +45,6 @@ for n in range(1, passes + 1):
 with open(result, "w") as fh:
     json.dump({"app_id": spark.sparkContext.applicationId, "runs": runs}, fh, indent=1)
 spark.stop()
+unexpected = sorted({r["query"] for r in runs if r["error"]} - known_failures)
+if unexpected:
+    sys.exit(f"queries failed: {unexpected}")

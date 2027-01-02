@@ -12,4 +12,6 @@ SPARK_CONF_DIR=$OUT/empty-conf "$SPARK_HOME/bin/spark-shell" --master "local[2]"
   --conf spark.plugins=io.flare.spark.plugin.FlareSparkPlugin --conf "spark.driver.extraClassPath=$FLARE_JAR" \
   --conf spark.eventLog.enabled=true --conf "spark.eventLog.dir=file://$EVENTS" --conf spark.eventLog.compress=false \
   --conf spark.ui.enabled=false < "$HERE/jobs/local.scala" > "$OUT/$name.log" 2>&1
-echo "$name exited with $?, $(app_id "$name")"
+status=$?
+echo "$name exited with $status, $(app_id "$name")"
+exit $status

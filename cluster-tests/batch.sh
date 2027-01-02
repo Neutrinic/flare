@@ -10,13 +10,15 @@
 #   kill   one worker's executors killed while they run tasks
 #   tpcds  every TPC-DS-derived query twice, without task spans
 #
-# Exits with the number of cases that did not pass.
+# A case passes if the signal it sends arrives, the application exits as it should and its telemetry matches
+# Spark's event log. Exits with the number of cases that did not pass.
 set -u
 source "$(dirname "$0")/common.sh"
 prefix=$1; shift
 cases=("${@:-}"); [ -n "${cases[0]}" ] || cases=(tpch local spec decom term kill tpcds)
 for case in "${cases[@]}"; do new_run "$prefix-$case"; done  # refuse before running anything
 failed=()
+problem() { echo "   PROBLEM: $*"; problems+=("$*"); }
 
 tpch() { # NAME
   # The cluster's own log level, because run.sh and busy read executor changes from the driver's log.
@@ -24,12 +26,15 @@ tpch() { # NAME
     --result "$OUT/$1.json" --log-level default
 }
 
-check() { # CASE [check_run.py arguments]
-  local name=$prefix-$1; shift
+check() { # [check_run.py arguments], for the current case
   local app; app=$(app_id "$name")
-  if [ -z "$app" ]; then echo "CHECK  $name never started an application"; failed+=("$name"); return; fi
-  python3 "$HERE/check_run.py" "$name" "$app" "$EVENTS" --log "$OUT/$name.log" "$@" || failed+=("$name")
+  if [ -z "$app" ]; then problem "never started an application"; return; fi
+  python3 "$HERE/check_run.py" "$name" "$app" "$EVENTS" --log "$OUT/$name.log" "$@" || problem "telemetry"
 }
+
+# finished STATUS: the application must have run to its end. check_run.py can't tell: it only knows what
+# Spark did, so a job that stopped halfway looks complete to it.
+finished() { [ "$1" = 0 ] || problem "the application exited with $1"; }
 
 # busy NAME: wait until the run has finished 200 tasks and the victim is running at least 2 more, so that
 # a failure test interrupts real work. A fixed delay can fire before the first task and test nothing.
@@ -65,36 +70,49 @@ REMOTE
 
 for case in "${cases[@]}"; do
   name=$prefix-$case
+  problems=()
   echo "### $case"
   case $case in
     tpch)
-      tpch "$name"; check tpch ;;
+      tpch "$name"; finished $?
+      check ;;
     local)
-      "$HERE/run_local.sh" "$name"; check local --local --expect job-failed ;;
+      "$HERE/run_local.sh" "$name"; finished $?
+      check --local --expect job-failed ;;
     spec)
       EXTRA_CONF="--conf spark.speculation=true --conf spark.speculation.interval=200ms --conf spark.speculation.multiplier=1.5 --conf spark.speculation.quantile=0.5" \
-        "$HERE/run.sh" "$name" all "$HERE/jobs/speculation.py" "$SLOW_HOST"
-      check spec --expect task-killed ;;
+        "$HERE/run.sh" "$name" all "$HERE/jobs/speculation.py" "$SLOW_HOST"; finished $?
+      check --expect task-killed ;;
     decom)
       EXTRA_CONF="--conf spark.decommission.enabled=true --conf spark.storage.decommission.enabled=true --conf spark.storage.decommission.shuffleBlocks.enabled=true" \
         tpch "$name" &
-      busy "$name" && signal_executors "$name" PWR
-      wait; check decom --expect decommissioned ;;
+      run=$!
+      { busy "$name" && signal_executors "$name" PWR; } || problem "the signal was not sent"
+      wait $run; finished $?
+      check --expect decommissioned ;;
     term)
       tpch "$name" &
-      busy "$name" && kill -TERM "$(driver_pid "$name")"
-      wait; check term --expect interrupted ;;
+      run=$!
+      { busy "$name" && kill -TERM "$(driver_pid "$name")"; } || problem "the signal was not sent"
+      wait $run && problem "the application finished in spite of SIGTERM"
+      check --expect interrupted ;;
     kill)
       tpch "$name" &
-      busy "$name" && signal_executors "$name" KILL
-      wait; check kill --expect task-lost ;;
+      run=$!
+      { busy "$name" && signal_executors "$name" KILL; } || problem "the signal was not sent"
+      wait $run; finished $?
+      check --expect task-lost ;;
     tpcds)
-      "$HERE/run.sh" "$name" stages "$HERE/jobs/tpcds.py" "$TPCDS_DATA" "$TPCDS_QUERIES" 2 "$OUT/$name.json"
-      grep "^pass" "$OUT/$name.log"; check tpcds
+      # shellcheck disable=SC2086
+      "$HERE/run.sh" "$name" stages "$HERE/jobs/tpcds.py" "$TPCDS_DATA" "$TPCDS_QUERIES" 2 "$OUT/$name.json" \
+        ${TPCDS_KNOWN_FAILURES:-}; finished $?
+      grep "^pass" "$OUT/$name.log"
+      check --granularity stages
       python3 "$HERE/check_fingerprints.py" "$name" ;;
     *)
-      echo "no such case: $case"; failed+=("$name") ;;
+      problem "no such case" ;;
   esac
+  if [ ${#problems[@]} -gt 0 ]; then failed+=("$name"); fi
 done
 echo "### ${#failed[@]} of ${#cases[@]} did not pass${failed[*]:+: ${failed[*]}}"
 exit ${#failed[@]}
