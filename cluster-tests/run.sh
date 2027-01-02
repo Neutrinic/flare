@@ -29,6 +29,7 @@ log=$OUT/$name.log
   --conf spark.eventLog.enabled=true --conf "spark.eventLog.dir=file://$EVENTS" --conf spark.eventLog.compress=false \
   ${EXTRA_CONF:-} "$@" > "$log" 2>&1 < /dev/null &
 submit=$!
+echo "$submit" > "$OUT/$name.pid"  # for driver_pid
 while kill -0 $submit 2>/dev/null; do
   removed=$(grep -c "StandaloneSchedulerBackend: Executor .* removed: " "$log")
   if [ "${removed:-0}" -gt "${MAX_REMOVED:-15}" ]; then

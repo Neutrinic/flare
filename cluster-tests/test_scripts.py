@@ -9,6 +9,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -221,34 +222,56 @@ class NamesTest(unittest.TestCase):
         self.assertEqual([n for n in sorted(names) if n not in flare], [])
 
 
+@unittest.skipUnless(sys.platform == "linux", "needs Linux process tools")
 class DriverPidTest(unittest.TestCase):
-    """The process a test kills must be its own."""
+    """The process a test kills must be the driver run.sh started, whatever other command lines say."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = pathlib.Path(tmp.name, "out")
+        self.out.mkdir()
+        java = pathlib.Path(tmp.name, "java")  # Python under the name of the process a driver runs as
+        java.symlink_to(sys.executable)
+        self.submit = [str(java), "-c", "import time; print(flush=True); time.sleep(60)",
+                       "org.apache.spark.deploy.SparkSubmit"]
+        self.config = pathlib.Path(tmp.name, "cluster.env")
+        self.config.write_text(f"OUT={self.out}; FLARE_JAR=f; AGENT_JAR=a; OTLP=o; GRAFANA=g; EVENTS=e\n")
+
+    def start(self, command):
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, start_new_session=True)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(os.killpg, process.pid, signal.SIGKILL)
+        return process, process.stdout.readline().strip()  # once it has printed, its command line is its own
 
     def driver_pid(self, name):
-        with tempfile.TemporaryDirectory() as tmp:
-            config = pathlib.Path(tmp, "cluster.env")
-            config.write_text(f"OUT={tmp}/out; FLARE_JAR=f; AGENT_JAR=a; OTLP=o; GRAFANA=g; EVENTS=e\n")
-            done = subprocess.run(["bash", "-c", 'source "$1"; driver_pid "$2"', "bash", HERE / "common.sh", name],
-                                  capture_output=True, text=True, env={**os.environ, "CONFIG": str(config)})
+        done = subprocess.run(["bash", "-c", 'source "$1"; driver_pid "$2"', "bash", HERE / "common.sh", name],
+                              capture_output=True, text=True, env={**os.environ, "CONFIG": str(self.config)})
         return done.returncode, done.stdout.strip()
 
-    @unittest.skipUnless(sys.platform == "linux", "reads /proc")
-    def test_only_the_exact_name_matches(self):
-        def submit(name):
-            process = subprocess.Popen([sys.executable, "-c", "import time; print(flush=True); time.sleep(60)",
-                                        "org.apache.spark.deploy.SparkSubmit", "--name", name, "--conf", "a=b", "job.py"],
-                                       stdout=subprocess.PIPE)
-            self.addCleanup(process.stdout.close)
-            self.addCleanup(process.wait)
-            self.addCleanup(process.kill)
-            process.stdout.readline()  # it has started, so its command line is its own
-            return str(process.pid)
-
-        submit("rc1X2-term")
-        submit("rc1.2-term-again")
+    def test_only_the_driver_that_was_started_is_found(self):
+        self.start([*self.submit, "--name", "other", "job.py", "--name", "rc1.2-term"])
+        self.start([*self.submit, "--name", "rc1X2-term", "job.py"])
+        self.start([*self.submit, "--name", "rc1.2-term", "job.py"])
         self.assertEqual(self.driver_pid("rc1.2-term"), (1, ""))
-        mine = submit("rc1.2-term")
-        self.assertEqual(self.driver_pid("rc1.2-term"), (0, mine))
+        mine, _ = self.start([*self.submit, "--name", "rc1.2-term", "job.py"])
+        (self.out / "rc1.2-term.pid").write_text(f"{mine.pid}\n")
+        self.assertEqual(self.driver_pid("rc1.2-term"), (0, str(mine.pid)))
+
+    def test_a_driver_behind_a_wrapper_is_found(self):
+        self.start([*self.submit, "--name", "t", "job.py"])
+        wrapper, driver = self.start(["bash", "-c", '"$@" & echo $!; wait', "bash", *self.submit, "--name", "t", "job.py"])
+        (self.out / "t.pid").write_text(f"{wrapper.pid}\n")
+        self.assertNotEqual(driver, str(wrapper.pid))
+        self.assertEqual(self.driver_pid("t"), (0, driver))
+
+    def test_a_run_that_has_ended_has_no_driver(self):
+        self.start([*self.submit, "--name", "t", "job.py"])
+        ended = subprocess.Popen(["true"])
+        ended.wait()
+        (self.out / "t.pid").write_text(f"{ended.pid}\n")
+        self.assertEqual(self.driver_pid("t"), (1, ""))
 
 
 class BatchTest(unittest.TestCase):

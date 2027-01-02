@@ -28,14 +28,19 @@ java_options() {
 
 app_id() { grep -oEm1 '(app|local)-[0-9]+(-[0-9]+)?' "$OUT/$1.log"; }
 
-# driver_pid NAME: the spark-submit JVM of a run. Compares whole arguments, because this process gets
-# killed: a pattern would let rc1.2 match rc1X2.
+# driver_pid NAME: the spark-submit JVM of a run: the one that is, or descends from, the process run.sh
+# started and recorded in out/NAME.pid. Not found by name, because this process gets killed and any other command line
+# can hold the same name, even as an argument of its job.
 driver_pid() {
-  local pid args i
+  local submitted pid ancestor
+  submitted=$(cat "$OUT/$1.pid" 2>/dev/null)
+  [ -n "$submitted" ] || return 1
   for pid in $(pgrep -f 'org\.apache\.spark\.deploy\.SparkSubmit'); do
-    { mapfile -d '' -t args < "/proc/$pid/cmdline"; } 2>/dev/null || continue
-    for ((i = 0; i + 1 < ${#args[@]}; i++)); do
-      if [ "${args[i]}" = --name ] && [ "${args[i + 1]}" = "$1" ]; then echo "$pid"; return 0; fi
+    [ "$(ps -o comm= -p "$pid")" = java ] || continue  # a wrapper's command line can name the class too
+    ancestor=$pid
+    while [ "${ancestor:-0}" -gt 1 ]; do
+      if [ "$ancestor" = "$submitted" ]; then echo "$pid"; return 0; fi
+      ancestor=$(ps -o ppid= -p "$ancestor" | tr -d ' ')
     done
   done
   return 1
