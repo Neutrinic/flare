@@ -89,6 +89,22 @@ jobs:
           docker run --rm -v "$PWD/alerting:/r" -w /r --entrypoint promtool prom/prometheus:v3.15.0 check rules flare-rules.yml
           docker run --rm -v "$PWD/alerting:/r" -w /r --entrypoint promtool prom/prometheus:v3.15.0 test rules flare-rules.test.yml
 
+  # The scripts that check a release on a real cluster (#250) fail when they should. No cluster here.
+  cluster-test-scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+
+      - name: Test the cluster test scripts
+        working-directory: cluster-tests
+        run: python -m unittest test_scripts.py
+
   # Changelog fragments (#194) parse, so a malformed one fails here rather than at release.
   changelog:
     runs-on: ubuntu-latest
