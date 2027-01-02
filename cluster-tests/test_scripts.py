@@ -10,6 +10,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -29,7 +30,7 @@ class Run:
         for job in (0, 1):
             self.event("JobStart")
             self.event("StageSubmitted")
-            self.spans.append(self.span(f"j{job}", "app", "spark.job"))
+            self.spans.append(self.span(f"j{job}", "app", "spark.job", **{"spark.job.result": "SUCCESS"}))
             self.spans.append(self.span(f"s{job}", f"j{job}", "spark.stage"))
             for executor in ("0", "1"):
                 self.task_end(executor)
@@ -55,6 +56,9 @@ class Run:
         return {"id": span_id, "parent": parent or "", "kind": kind, "error": False, "start": 0, "attributes": attributes,
                 "resource": {"service.name": "x", "flare.version": "1", "flare.role": role, "service.instance.id": role}}
 
+    def get(self, span_id):
+        return next(s for s in self.spans if s["id"] == span_id)
+
     def without(self, kind):
         self.spans = [s for s in self.spans if s["kind"] != kind]
 
@@ -62,6 +66,8 @@ class Run:
         self.job_ends[1] = {"Result": "JobFailed", "Exception": {"Message": message}}
         self.metrics[("flare_job_duration_milliseconds_count", "job_result")] = {"SUCCESS": 1.0, "FAILED": 1.0}
         self.metrics[("flare_application_duration_seconds_count", "application_result")] = {"FAILED": 1.0}
+        self.get("j1")["attributes"]["spark.job.result"] = "FAILED"
+        self.get("j1")["error"] = True
 
     def lose_executor_1(self):
         """Executor 1 dies with one more task running, and takes everything it had not exported with it."""
@@ -168,7 +174,25 @@ class CheckRunTest(unittest.TestCase):
         self.run_.metrics[("flare_task_duration_milliseconds_count", "task_result")] = {"SUCCESS": 3.0, "KILLED": 1.0}
         self.assertEqual(self.run_.check("--expect", "task-killed"), [])
         task["error"] = True
-        self.assertEqual(self.run_.check("--expect", "task-killed"), ["failed tasks are the error spans"])
+        self.assertEqual(self.run_.check("--expect", "task-killed"), ["task spans are errors only if they failed"])
+
+    def test_error_statuses_on_the_wrong_tasks_do_not_cancel_out(self):
+        self.run_.events[2]["Task End Reason"]["Reason"] = "TaskKilled"
+        self.run_.events[3]["Task End Reason"]["Reason"] = "ExceptionFailure"
+        killed, broken = self.run_.get("t00"), self.run_.get("t01")
+        killed["attributes"]["spark.task.result"], broken["attributes"]["spark.task.result"] = "KILLED", "FAILED"
+        self.run_.metrics[("flare_task_duration_milliseconds_count", "task_result")] = {
+            "SUCCESS": 2.0, "KILLED": 1.0, "FAILED": 1.0}
+        broken["error"] = True
+        self.assertEqual(self.run_.check(), [])
+        killed["error"], broken["error"] = True, False
+        self.assertEqual(self.run_.check(), ["task spans are errors only if they failed"])
+
+    def test_a_wrong_job_result_or_status_fails(self):
+        self.run_.get("j1")["error"] = True
+        self.assertEqual(self.run_.check(), ["job spans are errors only if they failed"])
+        self.run_.get("j1")["attributes"]["spark.job.result"] = "FAILED"
+        self.assertEqual(self.run_.check(), ["every job span has its result"])
 
     def test_a_killed_executor_may_lose_only_its_own_telemetry(self):
         self.run_.lose_executor_1()
@@ -197,10 +221,40 @@ class NamesTest(unittest.TestCase):
         self.assertEqual([n for n in sorted(names) if n not in flare], [])
 
 
+class DriverPidTest(unittest.TestCase):
+    """The process a test kills must be its own."""
+
+    def driver_pid(self, name):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = pathlib.Path(tmp, "cluster.env")
+            config.write_text(f"OUT={tmp}/out; FLARE_JAR=f; AGENT_JAR=a; OTLP=o; GRAFANA=g; EVENTS=e\n")
+            done = subprocess.run(["bash", "-c", 'source "$1"; driver_pid "$2"', "bash", HERE / "common.sh", name],
+                                  capture_output=True, text=True, env={**os.environ, "CONFIG": str(config)})
+        return done.returncode, done.stdout.strip()
+
+    @unittest.skipUnless(sys.platform == "linux", "reads /proc")
+    def test_only_the_exact_name_matches(self):
+        def submit(name):
+            process = subprocess.Popen([sys.executable, "-c", "import time; print(flush=True); time.sleep(60)",
+                                        "org.apache.spark.deploy.SparkSubmit", "--name", name, "--conf", "a=b", "job.py"],
+                                       stdout=subprocess.PIPE)
+            self.addCleanup(process.stdout.close)
+            self.addCleanup(process.wait)
+            self.addCleanup(process.kill)
+            process.stdout.readline()  # it has started, so its command line is its own
+            return str(process.pid)
+
+        submit("rc1X2-term")
+        submit("rc1.2-term-again")
+        self.assertEqual(self.driver_pid("rc1.2-term"), (1, ""))
+        mine = submit("rc1.2-term")
+        self.assertEqual(self.driver_pid("rc1.2-term"), (0, mine))
+
+
 class BatchTest(unittest.TestCase):
     """batch.sh with its run scripts and check_run.py replaced by stubs that exit as told."""
 
-    def batch(self, *cases, run=0, run_local=0, check=0):
+    def batch(self, *cases, run=0, run_local=0, check=0, prefix="t"):
         with tempfile.TemporaryDirectory() as tmp:
             here = pathlib.Path(tmp, "cluster-tests")
             here.mkdir()
@@ -218,7 +272,7 @@ class BatchTest(unittest.TestCase):
                 # Nothing is ever running here, so do not wait for it.
                 "seq() { echo 1; }; sleep() { :; }\n", newline="\n")
             environment = {k: v for k, v in os.environ.items() if k not in ("OUT", "CONFIG")}
-            done = subprocess.run(["bash", str(here / "batch.sh"), "t", *cases], capture_output=True, text=True,
+            done = subprocess.run(["bash", str(here / "batch.sh"), prefix, *cases], capture_output=True, text=True,
                                   env=environment)
             return done.returncode, done.stdout
 
@@ -232,6 +286,10 @@ class BatchTest(unittest.TestCase):
             self.assertEqual(status, 1, output)
             self.assertIn("the application exited with 3", output)
         self.assertEqual(self.batch("local", run_local=1)[0], 1)
+
+    def test_a_name_that_is_not_plain_is_refused(self):
+        self.assertEqual(self.batch("tpch", prefix="a/b")[0], 2)
+        self.assertEqual(self.batch("tpch", prefix="a b")[0], 2)
 
     def test_telemetry_that_does_not_match_fails(self):
         self.assertEqual(self.batch("tpch", "local", check=1)[0], 2)

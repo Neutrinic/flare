@@ -62,7 +62,7 @@ print(f"   {done} tasks done, {running} running on {sys.argv[1]}")' "$VICTIM_ADD
 
 signal_executors() { # NAME SIGNAL: to this run's executor JVMs on the victim; its worker stays up
   "${SSH[@]}" "$VICTIM" bash -s "$(app_id "$1")" "$2" <<'REMOTE'
-pids=$(pgrep -f "CoarseGrainedExecutorBackend.*--app-id $1" | tr '\n' ' ')
+pids=$(pgrep -f "CoarseGrainedExecutorBackend.*--app-id $1 " | tr '\n' ' ')
 echo "   SIG$2 to $(wc -w <<< "$pids") executors"
 kill -s "$2" $pids
 REMOTE

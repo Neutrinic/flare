@@ -86,6 +86,10 @@ def dropped_events(log):
         return sum("Dropping event from queue" in line for line in fh)
 
 
+def errors_match(spans, result):
+    return all(s["error"] == (s["attributes"].get(result) == "FAILED") for s in spans)
+
+
 def compare(args, spark, dropped):
     """(names of the failed checks, report lines)"""
     did = spark.did
@@ -149,10 +153,16 @@ def compare(args, spark, dropped):
         checks["every task measured with its result"] = tasks == expected_tasks and not lost
         if args.granularity == "all":
             checks["a span for every task with its result"] = results == expected_tasks
-            # Only a failure is an error. A killed copy is a normal outcome of speculation.
-            checks["failed tasks are the error spans"] = errors["spark.task.executor"] == expected_tasks.get("FAILED", 0)
         else:
             checks["no task spans"] = not task_spans
+    # Span by span, so that two mistakes can't cancel out. Only a failure is an error: a killed copy is a
+    # normal outcome of speculation.
+    job_spans = [s for s in spans if s["kind"] == "spark.job"]
+    checks["task spans are errors only if they failed"] = errors_match(task_spans, "spark.task.result")
+    checks["job spans are errors only if they failed"] = errors_match(job_spans, "spark.job.result")
+    if args.expect != "interrupted":  # the job that was running has no result
+        checks["every job span has its result"] = expected_jobs == collections.Counter(
+            s["attributes"].get("spark.job.result") for s in job_spans)
     if args.expect:
         checks[f"{args.expect} happened"] = {
             "job-failed": spark.job_results["JobFailed"] > 0,
